@@ -20,6 +20,12 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # A normal run takes 2-10 minutes. Without a limit a hung one would hold
+    # the concurrency group, and block later runs, for GitHub's default 6h.
+    timeout-minutes: 40
+    env:
+      # Print progress live, so log timestamps show where time was spent.
+      PYTHONUNBUFFERED: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -50,7 +56,22 @@ jobs:
       - name: Install Playwright Chromium
         run: playwright install --with-deps chromium
 
+      # Checks https://coins.bank.gov.ua/catalog.html - the shop itself,
+      # not a news feed. A coin can be announced days before it is
+      # actually purchasable, and popular releases sell out within
+      # minutes, so this is the check that catches the moment there is
+      # something to actually buy - and why it runs first, before the
+      # slower news and sitemap checks. The checks are independent: each
+      # runs even if an earlier one failed.
+      - name: Check catalog for new lots for sale
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_RECIPIENTS: ${{ secrets.TELEGRAM_RECIPIENTS }}
+        run: python scripts/check_lots.py
+
       - name: Check for new coin news
+        if: '!cancelled()'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -72,20 +93,6 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_RECIPIENTS: ${{ secrets.TELEGRAM_RECIPIENTS }}
         run: python scripts/check_sitemap.py
-
-      # Checks https://coins.bank.gov.ua/catalog.html - the shop itself,
-      # not a news feed. A coin can be announced days before it is
-      # actually purchasable, and popular releases sell out within
-      # minutes, so this is the check that catches the moment there is
-      # something to actually buy. Independent of the two checks above:
-      # runs even if either of them failed.
-      - name: Check catalog for new lots for sale
-        if: '!cancelled()'
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_RECIPIENTS: ${{ secrets.TELEGRAM_RECIPIENTS }}
-        run: python scripts/check_lots.py
 
       # Also runs after a failed check, so whatever progress was made (e.g.
       # articles already notified before an error) is persisted and not

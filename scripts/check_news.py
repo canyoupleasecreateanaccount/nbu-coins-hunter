@@ -21,7 +21,7 @@ from typing import Iterable
 from bs4 import BeautifulSoup
 
 from http_client import SiteClient
-from telegram_notify import format_message, send_telegram
+from telegram_notify import TelegramDeliveryError, format_message, send_telegram
 
 BASE_URL = "https://coins.bank.gov.ua/novini/t-14.html"
 
@@ -155,11 +155,12 @@ def main() -> None:
             )
             try:
                 send_telegram(text)
-            except Exception:
-                # Record the articles already delivered before re-raising, so
-                # the retry on the next run does not send them a second time.
-                # Everything not yet notified stays unseen and is retried.
-                seen_ids.add(article["id"])
+            except TelegramDeliveryError as exc:
+                # Save progress before re-raising. If some recipients did get
+                # this one, count it as sent so they are not messaged twice; if
+                # nobody did, leave it unseen so the next run tries again.
+                if exc.delivered:
+                    seen_ids.add(article["id"])
                 state["seen_ids"] = sorted(seen_ids, key=int)
                 save_state(state)
                 raise

@@ -393,3 +393,52 @@ def test_consecutive_requests_are_spaced_apart():
 
     # The second request waits out the minimum interval before firing.
     assert any(0 < s <= http_client.MIN_REQUEST_INTERVAL_SECONDS for s in slept)
+
+
+CATALOG_URL = "https://coins.bank.gov.ua/catalog.html"
+
+
+@pytest.mark.parametrize(
+    "url,body,expected",
+    [
+        (CATALOG_URL, '<div id="r_spisok"></div>', True),
+        (CATALOG_URL, "<html>proxy login</html>", False),
+        ("https://coins.bank.gov.ua/sitemap.xml", "<sitemapindex></sitemapindex>", True),
+        ("https://coins.bank.gov.ua/sitemap.xml", "<html></html>", False),
+        ("https://coins.bank.gov.ua/novini/t-14.html?page=2", '<div class="article_listing">', True),
+        ("https://coins.bank.gov.ua/novini/t-14.html?page=2", "<html></html>", False),
+        ("https://coins.bank.gov.ua/some-article/a-931.html", "<h1>x</h1>", True),
+    ],
+)
+def test_is_expected_page(url, body, expected):
+    resp = FakeResponse(200)
+    resp.text = body
+    assert http_client.is_expected_page(url, resp) is expected
+
+
+def test_get_does_not_accept_a_wrong_page_with_status_200():
+    client, _ = make_client([200])  # FakeResponse's body is not a catalog
+    client._find_working_proxy = lambda url: None
+
+    with pytest.raises(http_client.UnexpectedPage):
+        client.get(CATALOG_URL)
+
+
+def test_proxy_search_skips_wrong_pages_and_shares_the_winner(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setattr(http_client, "fetch_candidate_proxies", lambda: ["1.1.1.1:80", "2.2.2.2:80"])
+
+    def fake_get(url, headers, proxies, timeout):
+        resp = FakeResponse(200)
+        if "2.2.2.2" in proxies["http"]:
+            resp.text = '<div id="r_spisok"></div>'
+        return resp
+
+    monkeypatch.setattr(http_client.requests, "get", fake_get)
+    first, _ = make_client([])
+    first._find_working_proxy(CATALOG_URL)
+    assert first.session.proxies["http"] == "http://2.2.2.2:80"
+
+    # The next script's client tries that proxy before anything else.
+    second, _ = make_client([])
+    assert second._next_proxy_batch() == ["2.2.2.2:80", "1.1.1.1:80"]

@@ -34,13 +34,11 @@ env:
   # Note this is the age at which a missing run counts as a problem, not
   # how quickly we notice: the watchdog only looks every 16 hours.
   STALE_THRESHOLD_MINUTES: 720
-  # How many scheduled (not manual) runs to expect in a 24h window at the
-  # monitored workflow's 2-hour cadence - shown in the alert message for
-  # context. The alert itself only fires on zero: GitHub's scheduler can
-  # legitimately skip individual slots under load, and a single stale run
-  # is already caught by STALE_THRESHOLD_MINUTES above, so this check
-  # exists purely to catch "the schedule did not fire even once all day".
-  EXPECTED_SCHEDULED_RUNS_PER_DAY: 12
+  # Alert when fewer runs than this happened in 24h. The default of 1 only
+  # catches a complete stop. With the Cloudflare trigger deployed (see
+  # cloudflare/README.md), set the MIN_RUNS_PER_DAY repository variable to
+  # 8: GitHub's own cron delivers far fewer, so a dead trigger is noticed.
+  MIN_RUNS_PER_DAY: ${{ vars.MIN_RUNS_PER_DAY || '1' }}
   # Alert when this many most-recent completed runs failed back to back.
   # A single failure is often a transient network blip that the next run
   # recovers from on its own, so alerting on one would just be noise.
@@ -61,27 +59,22 @@ jobs:
           workflow_info=$(gh api "repos/${repo}/actions/workflows/${MONITORED_WORKFLOW}")
           state=$(echo "$workflow_info" | jq -r '.state')
 
-          # Scheduled-only runs, counted two ways: how many landed in the
-          # last 24h (catches chronic under-firing - e.g. GitHub silently
-          # skipping most slots - that a single fresh run would hide), and
-          # how long it has been since the last one (catches a schedule
-          # that has stopped dead, faster than waiting for the daily count
-          # to drop). A burst of manual workflow_dispatch runs (e.g. while
-          # debugging) must not be able to mask either - hence event=schedule.
+          # Runs from any trigger count: the Cloudflare trigger starts them
+          # with workflow_dispatch, GitHub's own cron with schedule.
           since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
-          scheduled_24h=$(gh api -X GET "repos/${repo}/actions/workflows/${MONITORED_WORKFLOW}/runs" -f event=schedule -f "created=>${since}" -f per_page=1)
-          scheduled_count_24h=$(echo "$scheduled_24h" | jq -r '.total_count')
+          runs_24h=$(gh api -X GET "repos/${repo}/actions/workflows/${MONITORED_WORKFLOW}/runs" -f "created=>${since}" -f per_page=1)
+          runs_count_24h=$(echo "$runs_24h" | jq -r '.total_count')
 
           # Handle an empty scheduled window before accessing any latest run.
-          if [ "$scheduled_count_24h" -eq 0 ]; then
+          if [ "$runs_count_24h" -eq 0 ]; then
             echo "alert=true" >> "$GITHUB_OUTPUT"
             echo "reason=0_runs" >> "$GITHUB_OUTPUT"
-            echo "message=⚠️ Workflow '${MONITORED_WORKFLOW}' had 0 runs (scheduled) in the last 24h (expected ~${EXPECTED_SCHEDULED_RUNS_PER_DAY}, every 2h). State: ${state}. GitHub's scheduler appears to have stopped firing it entirely." >> "$GITHUB_OUTPUT"
+            echo "message=⚠️ Workflow '${MONITORED_WORKFLOW}' had 0 runs in the last 24h (expected at least ${MIN_RUNS_PER_DAY}). State: ${state}. Nothing is starting it any more." >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          last_scheduled=$(gh api -X GET "repos/${repo}/actions/workflows/${MONITORED_WORKFLOW}/runs" -f event=schedule -f per_page=1)
-          last_scheduled_at=$(echo "$last_scheduled" | jq -r '.workflow_runs[0].created_at // empty')
+          last_run=$(gh api -X GET "repos/${repo}/actions/workflows/${MONITORED_WORKFLOW}/runs" -f per_page=1)
+          last_run_at=$(echo "$last_run" | jq -r '.workflow_runs[0].created_at // empty')
 
           # Any-trigger runs, for the failure-streak check below - a broken
           # script is broken regardless of what triggered it, and this also
@@ -105,23 +98,26 @@ jobs:
           ')
           completed_count=$(echo "$runs" | jq -r '[.workflow_runs[] | select(.conclusion != null)] | length')
 
-          minutes_since_scheduled="n/a"
-          if [ -n "$last_scheduled_at" ]; then
-            last_epoch=$(date -d "$last_scheduled_at" +%s)
+          minutes_since_run="n/a"
+          if [ -n "$last_run_at" ]; then
+            last_epoch=$(date -d "$last_run_at" +%s)
             now_epoch=$(date -u +%s)
-            minutes_since_scheduled=$(( (now_epoch - last_epoch) / 60 ))
+            minutes_since_run=$(( (now_epoch - last_epoch) / 60 ))
           fi
 
-          echo "State: $state. Scheduled runs in last 24h: ${scheduled_count_24h} (expected ~${EXPECTED_SCHEDULED_RUNS_PER_DAY})."
-          echo "Last scheduled run: ${last_scheduled_at:-never} (${minutes_since_scheduled} min ago)."
+          echo "State: $state. Runs in last 24h: ${runs_count_24h} (expected at least ${MIN_RUNS_PER_DAY})."
+          echo "Last run: ${last_run_at:-never} (${minutes_since_run} min ago)."
           echo "Consecutive failures among ${completed_count} recent completed runs (any trigger): ${failed_streak}"
 
           if [ "$state" != "active" ]; then
             echo "alert=true" >> "$GITHUB_OUTPUT"
             echo "message=⚠️ Workflow '${MONITORED_WORKFLOW}' is not active (state: ${state}). GitHub may have auto-disabled it after 60 days without repository activity - re-enable it from the Actions tab." >> "$GITHUB_OUTPUT"
-          elif [ "$minutes_since_scheduled" != "n/a" ] && [ "$minutes_since_scheduled" -gt "$STALE_THRESHOLD_MINUTES" ]; then
+          elif [ "$minutes_since_run" != "n/a" ] && [ "$minutes_since_run" -gt "$STALE_THRESHOLD_MINUTES" ]; then
             echo "alert=true" >> "$GITHUB_OUTPUT"
-            echo "message=⚠️ Workflow '${MONITORED_WORKFLOW}' hasn't had a *scheduled* run in ${minutes_since_scheduled} minutes (alert threshold: ${STALE_THRESHOLD_MINUTES} min; cron asks for every 2h, GitHub usually delivers every 3-8h). Last conclusion: ${last_conclusion}. If this persists, try disabling and re-enabling the workflow from the Actions tab - GitHub's scheduler can get stuck." >> "$GITHUB_OUTPUT"
+            echo "message=⚠️ Workflow '${MONITORED_WORKFLOW}' hasn't run in ${minutes_since_run} minutes (alert threshold: ${STALE_THRESHOLD_MINUTES} min; cron asks for every 2h, GitHub usually delivers every 3-8h). Last conclusion: ${last_conclusion}. If this persists, try disabling and re-enabling the workflow from the Actions tab - GitHub's scheduler can get stuck." >> "$GITHUB_OUTPUT"
+          elif [ "$runs_count_24h" -lt "$MIN_RUNS_PER_DAY" ]; then
+            echo "alert=true" >> "$GITHUB_OUTPUT"
+            echo "message=⚠️ Workflow '${MONITORED_WORKFLOW}' ran only ${runs_count_24h} times in the last 24h (expected at least ${MIN_RUNS_PER_DAY}). The Cloudflare trigger has probably stopped - check its logs and GitHub token." >> "$GITHUB_OUTPUT"
           elif [ "$completed_count" -ge "$CONSECUTIVE_FAILURES_TO_ALERT" ] && [ "$failed_streak" -ge "$CONSECUTIVE_FAILURES_TO_ALERT" ]; then
             # The workflow is running but every recent run failed. Its own
             # failure notification may be exactly what is broken (bad bot

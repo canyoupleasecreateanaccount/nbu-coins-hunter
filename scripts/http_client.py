@@ -55,8 +55,10 @@ The fallbacks, in order:
 from __future__ import annotations
 
 import concurrent.futures
+import os
 import random
 import time
+from pathlib import Path
 
 import requests
 
@@ -138,7 +140,22 @@ PROXY_TEST_CONCURRENCY = 15
 #: How many fresh batches of untested proxies to work through - in the
 #: initial search and again each time an adopted proxy later goes bad -
 #: before giving up on the proxy route entirely for a given request.
-MAX_PROXY_BATCHES = 3
+MAX_PROXY_BATCHES = 5
+
+#: Each check script is its own process with its own client. A proxy that
+#: worked for one is recorded in this file (in the runner's per-job temp
+#: directory) so the next one tries it first instead of searching from zero.
+WORKING_PROXIES_FILENAME = "nbu-working-proxies.txt"
+
+#: (URL fragment, strings of which at least one must appear in the body).
+#: An HTTP 200 is not proof of a real page: on 2026-10-21 something else
+#: came back with status 200, the sitemap failed to parse, and the catalog
+#: was recorded as empty - which made old lots look new on the next run.
+EXPECTED_PAGE_MARKERS = [
+    (".xml", ("<urlset", "<sitemapindex")),
+    ("/catalog.html", ("r_spisok", "product__name")),
+    ("/novini/t-", ("article_listing",)),
+]
 
 #: Once routed through an already-adopted proxy, a lower timeout and
 #: attempt count than the direct-request defaults: a genuinely working
@@ -165,6 +182,38 @@ def build_headers(user_agent: str) -> dict[str, str]:
 def is_bunny_shield_challenge(resp: requests.Response) -> bool:
     """Return True if ``resp`` is Bunny Shield's JS challenge page, not a plain block."""
     return resp.headers.get("CDN-Challenge") == "true"
+
+
+def is_expected_page(url: str, resp: requests.Response) -> bool:
+    """Return False if a "successful" ``resp`` is clearly not the page at ``url``."""
+    if is_bunny_shield_challenge(resp):
+        return False
+    for fragment, markers in EXPECTED_PAGE_MARKERS:
+        if fragment in url:
+            return any(marker in resp.text for marker in markers)
+    return True
+
+
+def _working_proxies_file() -> Path | None:
+    """Return where working proxies are shared between scripts, or None outside Actions."""
+    temp_dir = os.environ.get("RUNNER_TEMP")
+    return Path(temp_dir) / WORKING_PROXIES_FILENAME if temp_dir else None
+
+
+def load_working_proxies() -> list[str]:
+    """Return "ip:port" proxies that worked earlier in this job, most recent first."""
+    path = _working_proxies_file()
+    if path is None or not path.exists():
+        return []
+    return list(dict.fromkeys(reversed(path.read_text(encoding="utf-8").split())))
+
+
+def remember_working_proxy(candidate: str) -> None:
+    """Record a proxy that just worked, for the scripts that run after this one."""
+    path = _working_proxies_file()
+    if path is not None:
+        with path.open("a", encoding="utf-8") as file:
+            file.write(candidate + "\n")
 
 
 def parse_plain_proxy_list(text: str) -> set[str]:
@@ -255,6 +304,10 @@ class BunnyShieldBlocked(requests.HTTPError):
         self.is_js_challenge = is_js_challenge
 
 
+class UnexpectedPage(requests.RequestException):
+    """Raised when a page answers with HTTP 200 but its content is not that page."""
+
+
 class SiteClient:
     """A polite, retrying HTTP client that reuses one session for a whole run.
 
@@ -327,6 +380,8 @@ class SiteClient:
                     # Either a success, or a genuine error (404, ...) that
                     # retrying cannot fix - raise_for_status decides which.
                     resp.raise_for_status()
+                    if not is_expected_page(url, resp):
+                        raise UnexpectedPage(f"HTTP 200 with unexpected content for {url}", response=resp)
                     return resp
                 if resp.status_code == 403:
                     is_challenge = is_bunny_shield_challenge(resp)
@@ -360,6 +415,8 @@ class SiteClient:
                 self._proxy_pool = fetch_candidate_proxies()
             except requests.RequestException:
                 self._proxy_pool = []
+            known = load_working_proxies()
+            self._proxy_pool = known + [c for c in self._proxy_pool if c not in known]
 
         untested = [candidate for candidate in self._proxy_pool if candidate not in self._tried_proxies]
         batch = untested[:MAX_PROXY_CANDIDATES]
@@ -391,7 +448,9 @@ class SiteClient:
                 )
             except requests.RequestException:
                 return None
-            return (proxy_url, resp) if resp.status_code == 200 else None
+            if resp.status_code != 200 or not is_expected_page(url, resp):
+                return None
+            return proxy_url, resp
 
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=PROXY_TEST_CONCURRENCY)
         found: tuple[str, requests.Response] | None = None
@@ -410,6 +469,7 @@ class SiteClient:
         proxy_url, resp = found
         print(f"  {url} -> found a working free proxy ({proxy_url})")
         self._use_proxy({"http": proxy_url, "https": proxy_url})
+        remember_working_proxy(proxy_url.removeprefix("http://"))
         return resp
 
     def _solve_challenge(self, url: str) -> None:
@@ -490,6 +550,10 @@ class SiteClient:
             print(f"  {url} -> {exc}, trying a free public proxy...")
             is_challenge = exc.is_js_challenge
             last_error: requests.RequestException = exc
+        except UnexpectedPage as exc:
+            print(f"  {url} -> {exc}, trying a free public proxy...")
+            is_challenge = is_bunny_shield_challenge(exc.response)
+            last_error = exc
         except requests.ConnectionError as exc:
             # The direct retries are already used up. The edge refusing the
             # connection outright (rather than answering 403) is the same

@@ -191,8 +191,13 @@ def test_delivery_outcomes_are_safe_and_continue(monkeypatch, capsys, outcome):
     diagnostic += output.out + output.err
     for private in (token, chat_id, url, "api.telegram.org", "other-token", "second-chat"):
         assert private not in diagnostic
-    assert attempts == [chat_id] * (3 if outcome == 429 else 1) + ["second-chat"]
-    assert waits == ([0.0, 0.0] if outcome == 429 else [])
+    assert attempts == [chat_id] * (1 if outcome in (200, 401) else 3) + ["second-chat"]
+    if outcome in (200, 401):
+        assert waits == []
+    elif outcome == 429:
+        assert waits == [0.0, 0.0]
+    else:
+        assert waits == [telegram_notify.DEFAULT_RETRY_AFTER_SECONDS] * 2
 
 
 def test_invalid_recipient_diagnostic_does_not_echo_input(monkeypatch):

@@ -1,0 +1,16 @@
+name = "nbu-coins-hunter-trigger"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+[triggers]
+crons = ["7,37 * * * *"] # every 30 minutes
+
+[vars]
+GITHUB_REPO = "canyoupleasecreateanaccount/nbu-coins-hunter"
+WORKFLOW_FILE = "check-coin-news.yml"
+
+# Secrets, set with `npx wrangler secret put NAME` - never write them here:
+#   GITHUB_TOKEN        fine-grained token, this repo only, "Actions: Read and write"
+#   TELEGRAM_BOT_TOKEN  optional, for alerts when a run cannot be started
+#   TELEGRAM_CHAT_ID    optional, same
