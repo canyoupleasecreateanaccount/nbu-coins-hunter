@@ -10,7 +10,7 @@ import pytest
 from test_workflow_notifications import notification_script
 
 
-def check_health(tmp_path, conclusions, scheduled_count=12, last_scheduled=True):
+def check_health(tmp_path, conclusions, scheduled_count=12, last_scheduled=True, minimum=1):
     runs = {"total_count": len(conclusions), "workflow_runs": [
         {"conclusion": conclusion} for conclusion in conclusions
     ]}
@@ -19,7 +19,7 @@ def check_health(tmp_path, conclusions, scheduled_count=12, last_scheduled=True)
 gh() {{
   case "$*" in
     *'created=>'*) printf '%s\\n' '{json.dumps({"total_count": scheduled_count, "workflow_runs": []})}' ;;
-    *'event=schedule'*) printf '%s\\n' '{json.dumps(last)}' ;;
+    *'-f per_page=1'*) printf '%s\\n' '{json.dumps(last)}' ;;
     *'runs?per_page='*) printf '%s\\n' '{json.dumps(runs)}' ;;
     *) printf '%s\\n' '{{"state":"active"}}' ;;
   esac
@@ -34,7 +34,7 @@ date() {{
 '''
     output = tmp_path / "outputs"
     env = dict(os.environ, GITHUB_OUTPUT=str(output), MONITORED_WORKFLOW="check-coin-news.yml",
-               STALE_THRESHOLD_MINUTES="360", EXPECTED_SCHEDULED_RUNS_PER_DAY="12",
+               STALE_THRESHOLD_MINUTES="360", MIN_RUNS_PER_DAY=str(minimum),
                CONSECUTIVE_FAILURES_TO_ALERT="3")
     result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", prelude +
                              notification_script("watchdog.yml", "Check monitored workflow health")],
@@ -80,3 +80,8 @@ def test_non_failure_conclusions_break_failure_streak(tmp_path, conclusion):
 ])
 def test_only_completed_failures_reach_threshold(tmp_path, conclusions, alert):
     assert check_health(tmp_path, conclusions)["alert"] == alert
+
+
+@pytest.mark.parametrize("count,minimum,alert", [(5, 1, "false"), (5, 8, "true"), (8, 8, "false")])
+def test_too_few_runs_alerts_only_below_the_configured_minimum(tmp_path, count, minimum, alert):
+    assert check_health(tmp_path, ["success"], scheduled_count=count, minimum=minimum)["alert"] == alert

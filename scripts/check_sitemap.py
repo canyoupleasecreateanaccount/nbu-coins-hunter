@@ -28,7 +28,7 @@ from bs4 import BeautifulSoup
 
 from check_news import PAGE_URLS, fetch_articles, get_keywords, matches_keywords
 from http_client import SiteClient
-from telegram_notify import format_message, send_telegram
+from telegram_notify import TelegramDeliveryError, format_message, send_telegram
 
 SITEMAP_INDEX_URL = "https://coins.bank.gov.ua/sitemap.xml"
 
@@ -172,10 +172,12 @@ def main() -> None:
                 )
                 try:
                     send_telegram(text)
-                except Exception:
-                    # Record this one as seen before re-raising, so the retry
-                    # on the next run does not notify about it twice.
-                    seen_ids.add(article_id)
+                except TelegramDeliveryError as exc:
+                    # Save progress before re-raising. If some recipients did get
+                    # this one, count it as sent so they are not messaged twice; if
+                    # nobody did, leave it unseen so the next run tries again.
+                    if exc.delivered:
+                        seen_ids.add(article_id)
                     state["seen_ids"] = sorted(seen_ids, key=int)
                     save_state(state)
                     raise

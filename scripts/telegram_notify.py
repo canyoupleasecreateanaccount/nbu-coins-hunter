@@ -79,6 +79,19 @@ MAX_SEND_ATTEMPTS = 3
 DEFAULT_RETRY_AFTER_SECONDS = 3.0
 
 
+class TelegramDeliveryError(RuntimeError):
+    """Raised when at least one recipient did not get a message.
+
+    ``delivered`` is how many recipients did get it. Callers use it to
+    decide whether to try the message again on the next run: with zero
+    deliveries nobody has seen the alert, so it must not be marked as sent.
+    """
+
+    def __init__(self, message: str, delivered: int):
+        super().__init__(message)
+        self.delivered = delivered
+
+
 def _retry_after_seconds(resp: requests.Response) -> float:
     """Extract Telegram's requested wait from a 429 response, with a sane default.
 
@@ -102,22 +115,37 @@ def _retry_after_seconds(resp: requests.Response) -> float:
 
 
 def _send_to_recipient(token: str, chat_id: str, text: str, sleep=time.sleep) -> None:
-    """Deliver one message to one chat, honouring Telegram's rate limiting."""
+    """Deliver one message to one chat, retrying rate limits and transient failures.
+
+    A timeout can hide a message Telegram did accept, so a retry may send a
+    duplicate - far better here than losing a "coin is on sale" alert.
+    """
     for attempt in range(1, MAX_SEND_ATTEMPTS + 1):
-        resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data={
-                "chat_id": chat_id,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": False,
-            },
-            timeout=30,
-        )
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data={
+                    "chat_id": chat_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": False,
+                },
+                timeout=30,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == MAX_SEND_ATTEMPTS:
+                raise
+            print(f"  Telegram unreachable, retrying in {DEFAULT_RETRY_AFTER_SECONDS:.1f}s")
+            sleep(DEFAULT_RETRY_AFTER_SECONDS)
+            continue
         if resp.status_code == 429 and attempt < MAX_SEND_ATTEMPTS:
             wait = _retry_after_seconds(resp)
             print(f"  Telegram rate-limited, waiting {wait:.1f}s")
             sleep(wait)
+            continue
+        if resp.status_code >= 500 and attempt < MAX_SEND_ATTEMPTS:
+            print(f"  Telegram returned HTTP {resp.status_code}, retrying in {DEFAULT_RETRY_AFTER_SECONDS:.1f}s")
+            sleep(DEFAULT_RETRY_AFTER_SECONDS)
             continue
         resp.raise_for_status()
         return
@@ -133,7 +161,8 @@ def send_telegram(text: str, sleep=time.sleep) -> None:
     shows up as failed (and triggers the workflow's failure notification).
     """
     errors = []
-    for token, chat_id in get_recipients():
+    recipients = get_recipients()
+    for token, chat_id in recipients:
         try:
             _send_to_recipient(token, chat_id, text, sleep=sleep)
         except requests.RequestException as exc:
@@ -148,4 +177,7 @@ def send_telegram(text: str, sleep=time.sleep) -> None:
                 reason = "request error"
             errors.append(reason)
     if errors:
-        raise RuntimeError("Failed to deliver Telegram message: " + "; ".join(errors)) from None
+        raise TelegramDeliveryError(
+            "Failed to deliver Telegram message: " + "; ".join(errors),
+            delivered=len(recipients) - len(errors),
+        ) from None

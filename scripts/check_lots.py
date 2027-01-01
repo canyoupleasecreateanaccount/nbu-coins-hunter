@@ -38,7 +38,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 from http_client import SiteClient
-from telegram_notify import format_message, send_telegram
+from telegram_notify import TelegramDeliveryError, format_message, send_telegram
 
 BASE_URL = "https://coins.bank.gov.ua/catalog.html"
 
@@ -170,12 +170,12 @@ def main() -> None:
             )
             try:
                 send_telegram(text)
-            except Exception:
-                # Record the lots already delivered before re-raising, so
-                # the retry on the next run does not send them a second
-                # time. Everything not yet notified stays out of this
-                # saved snapshot and is retried next run.
-                previous_ids.add(lot["id"])
+            except TelegramDeliveryError as exc:
+                # Save progress before re-raising. If some recipients did get
+                # this one, count it as sent so they are not messaged twice; if
+                # nobody did, leave it unseen so the next run tries again.
+                if exc.delivered:
+                    previous_ids.add(lot["id"])
                 state["available_ids"] = sorted(previous_ids, key=int)
                 save_state(state)
                 raise
